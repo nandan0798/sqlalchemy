@@ -36,6 +36,7 @@ from typing import Any
 from typing import Callable
 from typing import Collection
 from typing import Dict
+from typing import FrozenSet
 from typing import Generator
 from typing import Iterable
 from typing import List
@@ -1822,6 +1823,23 @@ class Inspector(inspection.Inspectable["Inspector"]):
         "nulls_last": operators.nulls_last_op,
     }
 
+    @staticmethod
+    def _index_signature(
+        index: sa_schema.Index,
+    ) -> Tuple[FrozenSet[str], bool]:
+        """Return a comparable signature for an unnamed index.
+
+        Used to detect an already-present, equivalent index when reflecting
+        onto a Table that already carries index definitions.
+
+        """
+        return (
+            frozenset(
+                c.name for c in index.columns if c.name is not None
+            ),
+            bool(index.unique),
+        )
+
     def _reflect_indexes(
         self,
         _reflect_info: _ReflectionInfo,
@@ -1834,6 +1852,19 @@ class Inspector(inspection.Inspectable["Inspector"]):
     ) -> None:
         # Indexes
         indexes = _reflect_info.indexes.get(table_key, [])
+
+        # when reflecting onto a Table that already has index definitions
+        # (e.g. extend_existing=True on a declaratively mapped class), avoid
+        # appending a duplicate of an index that is already present.  Named
+        # indexes are matched by name; unnamed indexes are matched by their
+        # (column set, unique flag) signature.
+        existing_index_names = {
+            idx.name for idx in table.indexes if idx.name is not None
+        }
+        existing_index_sigs = {
+            self._index_signature(idx) for idx in table.indexes
+        }
+
         for index_d in indexes:
             name = index_d["name"]
             columns = index_d["column_names"]
@@ -1845,6 +1876,13 @@ class Inspector(inspection.Inspectable["Inspector"]):
 
             duplicates = index_d.get("duplicates_constraint")
             if include_columns and not set(columns).issubset(include_columns):
+                continue
+            if name is not None and name in existing_index_names:
+                continue
+            if name is None and (
+                frozenset(c for c in columns if c is not None),
+                bool(unique),
+            ) in existing_index_sigs:
                 continue
             if duplicates:
                 continue
@@ -1899,6 +1937,21 @@ class Inspector(inspection.Inspectable["Inspector"]):
         reflection_options: Dict[str, Any],
     ) -> None:
         constraints = _reflect_info.unique_constraints.get(table_key, [])
+
+        # avoid appending a unique constraint that the Table already carries
+        # (e.g. reflecting with extend_existing=True onto a declaratively
+        # mapped class).  Named constraints match by name; unnamed constraints
+        # match by their constrained column set.
+        existing_uq = [
+            c
+            for c in table.constraints
+            if isinstance(c, sa_schema.UniqueConstraint)
+        ]
+        existing_uq_names = {c.name for c in existing_uq if c.name is not None}
+        existing_uq_sigs = {
+            frozenset(col.name for col in c.columns) for c in existing_uq
+        }
+
         # Unique Constraints
         for const_d in constraints:
             conname = const_d["name"]
@@ -1909,6 +1962,10 @@ class Inspector(inspection.Inspectable["Inspector"]):
             if include_columns and not set(columns).issubset(include_columns):
                 continue
             if duplicates:
+                continue
+            if conname is not None and conname in existing_uq_names:
+                continue
+            if conname is None and frozenset(columns) in existing_uq_sigs:
                 continue
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
@@ -1947,7 +2004,30 @@ class Inspector(inspection.Inspectable["Inspector"]):
         reflection_options: Dict[str, Any],
     ) -> None:
         constraints = _reflect_info.check_constraints.get(table_key, [])
+
+        # avoid appending a check constraint that the Table already carries
+        # (e.g. reflecting with extend_existing=True onto a declaratively
+        # mapped class).  Named constraints match by name; unnamed constraints
+        # match by their SQL text.
+        existing_ck = [
+            c
+            for c in table.constraints
+            if isinstance(c, sa_schema.CheckConstraint)
+        ]
+        existing_ck_names = {c.name for c in existing_ck if c.name is not None}
+        existing_ck_sqltext = {
+            str(c.sqltext) for c in existing_ck if c.name is None
+        }
+
         for const_d in constraints:
+            conname = const_d.get("name")
+            if conname is not None and conname in existing_ck_names:
+                continue
+            if (
+                conname is None
+                and str(const_d.get("sqltext", "")) in existing_ck_sqltext
+            ):
+                continue
             table.append_constraint(sa_schema.CheckConstraint(**const_d))
 
     def _reflect_table_comment(

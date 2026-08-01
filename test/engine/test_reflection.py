@@ -2,6 +2,7 @@ import itertools
 import unicodedata
 
 import sqlalchemy as sa
+from sqlalchemy import CheckConstraint
 from sqlalchemy import Computed
 from sqlalchemy import Connection
 from sqlalchemy import DefaultClause
@@ -490,6 +491,88 @@ class ReflectionTest(fixtures.TestBase, ComparesTables):
                 ),
                 1,
             )
+
+    def test_extend_existing_declared_dont_dupe_schema_items(
+        self, connection, metadata
+    ):
+        """reflecting with extend_existing=True onto a Table that already
+        declares equivalent indexes, unique constraints and check constraints
+        must not append duplicate copies of those items.
+
+        The foreign key path is unaffected and already deduplicates; it is
+        asserted here as well to guard against regressions.
+
+        """
+        m = metadata
+        Table(
+            "parent",
+            m,
+            Column("id", Integer, primary_key=True),
+        )
+        Table(
+            "t",
+            m,
+            Column("id", Integer, primary_key=True),
+            Column("name", String(50)),
+            Column("email", String(50)),
+            Column("age", Integer),
+            Column("parent_id", Integer, ForeignKey("parent.id")),
+            Index("ix_t_name", "name"),
+            Index("ix_t_email_unique", "email", unique=True),
+            UniqueConstraint("age", name="uq_t_age"),
+            CheckConstraint("age >= 0", name="ck_t_age"),
+        )
+        m.create_all(connection)
+
+        m2 = MetaData()
+        Table(
+            "parent",
+            m2,
+            Column("id", Integer, primary_key=True),
+        )
+        Table(
+            "t",
+            m2,
+            Column("id", Integer, primary_key=True),
+            Column("name", String(50)),
+            Column("email", String(50)),
+            Column("age", Integer),
+            Column("parent_id", Integer, ForeignKey("parent.id")),
+            Index("ix_t_name", "name"),
+            Index("ix_t_email_unique", "email", unique=True),
+            UniqueConstraint("age", name="uq_t_age"),
+            CheckConstraint("age >= 0", name="ck_t_age"),
+        )
+        t2 = Table(
+            "t",
+            m2,
+            extend_existing=True,
+            autoload_with=connection,
+        )
+
+        # indexes: each name present exactly once
+        idx_names = sorted(ix.name for ix in t2.indexes)
+        eq_(idx_names, ["ix_t_email_unique", "ix_t_name"])
+
+        # unique constraints not duplicated
+        uqs = [
+            c for c in t2.constraints if isinstance(c, UniqueConstraint)
+        ]
+        eq_([c.name for c in uqs], ["uq_t_age"])
+
+        # check constraints not duplicated
+        cks = [
+            c for c in t2.constraints if isinstance(c, CheckConstraint)
+        ]
+        eq_([c.name for c in cks], ["ck_t_age"])
+
+        # foreign keys not duplicated
+        fks = [
+            c
+            for c in t2.constraints
+            if isinstance(c, sa.ForeignKeyConstraint)
+        ]
+        eq_(len(fks), 1)
 
     def test_include_columns_indexes(self, connection, metadata):
         m = metadata
