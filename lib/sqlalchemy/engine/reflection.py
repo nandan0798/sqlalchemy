@@ -1834,6 +1834,21 @@ class Inspector(inspection.Inspectable["Inspector"]):
     ) -> None:
         # Indexes
         indexes = _reflect_info.indexes.get(table_key, [])
+        # When reflecting into a Table that was already populated (e.g. via
+        # ``extend_existing=True`` or ``DeferredReflection.prepare``), items
+        # declared on the model may collide with items produced from the
+        # database. Merge such items in by name (for named indexes) or by a
+        # column/unique signature (for anonymous ones), so that we don't
+        # end up with duplicate ``Index`` objects on the same table.
+        existing_index_names = {ix.name for ix in table.indexes if ix.name}
+        existing_index_sigs = {
+            (
+                tuple(c.name for c in ix.columns),
+                bool(ix.unique),
+            )
+            for ix in table.indexes
+            if not ix.name
+        }
         for index_d in indexes:
             name = index_d["name"]
             columns = index_d["column_names"]
@@ -1848,6 +1863,17 @@ class Inspector(inspection.Inspectable["Inspector"]):
                 continue
             if duplicates:
                 continue
+            # Skip reflected indexes that are already declared on the table.
+            if name is not None:
+                if name in existing_index_names:
+                    continue
+            else:
+                sig = (
+                    tuple(c for c in columns if c is not None),
+                    bool(unique),
+                )
+                if sig in existing_index_sigs:
+                    continue
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
             idx_element: Any
@@ -1900,6 +1926,19 @@ class Inspector(inspection.Inspectable["Inspector"]):
     ) -> None:
         constraints = _reflect_info.unique_constraints.get(table_key, [])
         # Unique Constraints
+        # Track names / signatures of unique constraints already present on
+        # the table so we don't re-add constraints declared on the model
+        # when merging in reflected metadata (e.g. ``extend_existing=True``).
+        existing_uq_names = {
+            c.name
+            for c in table.constraints
+            if isinstance(c, sa_schema.UniqueConstraint) and c.name
+        }
+        existing_uq_sigs = {
+            tuple(col.name for col in c.columns)
+            for c in table.constraints
+            if isinstance(c, sa_schema.UniqueConstraint) and not c.name
+        }
         for const_d in constraints:
             conname = const_d["name"]
             columns = const_d["column_names"]
@@ -1910,6 +1949,13 @@ class Inspector(inspection.Inspectable["Inspector"]):
                 continue
             if duplicates:
                 continue
+            # Skip constraints already declared on the model.
+            if conname is not None:
+                if conname in existing_uq_names:
+                    continue
+            else:
+                if tuple(columns) in existing_uq_sigs:
+                    continue
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
             constrained_cols = []
@@ -1947,7 +1993,29 @@ class Inspector(inspection.Inspectable["Inspector"]):
         reflection_options: Dict[str, Any],
     ) -> None:
         constraints = _reflect_info.check_constraints.get(table_key, [])
+        # Track existing check constraints so items already declared on the
+        # model are not appended a second time when merging in reflected
+        # metadata. Named constraints match by name; anonymous ones match
+        # by their SQL text.
+        existing_ck_names = {
+            c.name
+            for c in table.constraints
+            if isinstance(c, sa_schema.CheckConstraint) and c.name
+        }
+        existing_ck_sqltexts = {
+            str(c.sqltext)
+            for c in table.constraints
+            if isinstance(c, sa_schema.CheckConstraint) and not c.name
+        }
         for const_d in constraints:
+            conname = const_d.get("name")
+            if conname is not None:
+                if conname in existing_ck_names:
+                    continue
+            else:
+                sqltext = const_d.get("sqltext")
+                if sqltext is not None and str(sqltext) in existing_ck_sqltexts:
+                    continue
             table.append_constraint(sa_schema.CheckConstraint(**const_d))
 
     def _reflect_table_comment(

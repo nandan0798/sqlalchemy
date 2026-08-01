@@ -491,6 +491,80 @@ class ReflectionTest(fixtures.TestBase, ComparesTables):
                 1,
             )
 
+    def test_extend_existing_reflect_dedupe_declared_items(
+        self, connection, metadata
+    ):
+        """items declared on the Table (indexes, unique/check constraints)
+        should not be duplicated when the same items are also brought back
+        by reflection into a pre-existing Table (e.g. via
+        ``extend_existing=True`` / ``DeferredReflection.prepare``).
+
+        Foreign key constraints already dedupe on their own and are left
+        untouched here.
+        """
+        m = metadata
+        Table(
+            "t",
+            m,
+            Column("id", Integer, primary_key=True),
+            Column("code", sa.String(50)),
+            Column("value", Integer),
+            sa.UniqueConstraint("code", name="uq_t_code"),
+            sa.CheckConstraint("value >= 0", name="ck_t_value"),
+            Index("ix_t_value", "value"),
+        )
+        m.create_all(connection)
+
+        # first define the table on m2 with matching items
+        m2 = MetaData()
+        Table(
+            "t",
+            m2,
+            Column("id", Integer, primary_key=True),
+            Column("code", sa.String(50)),
+            Column("value", Integer),
+            sa.UniqueConstraint("code", name="uq_t_code"),
+            sa.CheckConstraint("value >= 0", name="ck_t_value"),
+            Index("ix_t_value", "value"),
+        )
+        # then re-run Table("t", m2, ...) with extend_existing + autoload,
+        # which routes through the "extend existing table" reflection path
+        # and re-merges reflected indexes / constraints on top of the ones
+        # already declared on the table above.
+        t2 = Table(
+            "t",
+            m2,
+            extend_existing=True,
+            autoload_with=connection,
+        )
+
+        eq_(
+            len([ix for ix in t2.indexes if ix.name == "ix_t_value"]),
+            1,
+        )
+        eq_(
+            len(
+                [
+                    c
+                    for c in t2.constraints
+                    if isinstance(c, sa.UniqueConstraint)
+                    and c.name == "uq_t_code"
+                ]
+            ),
+            1,
+        )
+        eq_(
+            len(
+                [
+                    c
+                    for c in t2.constraints
+                    if isinstance(c, sa.CheckConstraint)
+                    and c.name == "ck_t_value"
+                ]
+            ),
+            1,
+        )
+
     def test_include_columns_indexes(self, connection, metadata):
         m = metadata
 
