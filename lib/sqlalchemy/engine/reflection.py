@@ -1834,6 +1834,11 @@ class Inspector(inspection.Inspectable["Inspector"]):
     ) -> None:
         # Indexes
         indexes = _reflect_info.indexes.get(table_key, [])
+
+        # collect existing index names to avoid duplicates when
+        # extend_existing is used with autoload_replace=False
+        existing_indexes = {idx.name for idx in table.indexes}
+
         for index_d in indexes:
             name = index_d["name"]
             columns = index_d["column_names"]
@@ -1848,6 +1853,11 @@ class Inspector(inspection.Inspectable["Inspector"]):
                 continue
             if duplicates:
                 continue
+
+            # skip indexes that already exist on the table by name
+            if name in existing_indexes:
+                continue
+
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
             idx_element: Any
@@ -1899,6 +1909,23 @@ class Inspector(inspection.Inspectable["Inspector"]):
         reflection_options: Dict[str, Any],
     ) -> None:
         constraints = _reflect_info.unique_constraints.get(table_key, [])
+
+        # collect existing unique constraint names to avoid duplicates
+        # when extend_existing is used with autoload_replace=False
+        existing_uq_names = {
+            c.name
+            for c in table.constraints
+            if isinstance(c, sa_schema.UniqueConstraint) and c.name is not None
+        }
+
+        # also collect the column sets of unnamed unique constraints
+        # so we can deduplicate those as well
+        existing_uq_col_sets = {
+            frozenset(col.name for col in c.columns)
+            for c in table.constraints
+            if isinstance(c, sa_schema.UniqueConstraint) and c.name is None
+        }
+
         # Unique Constraints
         for const_d in constraints:
             conname = const_d["name"]
@@ -1910,6 +1937,13 @@ class Inspector(inspection.Inspectable["Inspector"]):
                 continue
             if duplicates:
                 continue
+
+            # skip unique constraints that already exist on the table
+            if conname is not None and conname in existing_uq_names:
+                continue
+            if conname is None and frozenset(columns) in existing_uq_col_sets:
+                continue
+
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
             constrained_cols = []
@@ -1947,7 +1981,32 @@ class Inspector(inspection.Inspectable["Inspector"]):
         reflection_options: Dict[str, Any],
     ) -> None:
         constraints = _reflect_info.check_constraints.get(table_key, [])
+
+        # collect existing check constraint names to avoid duplicates
+        # when extend_existing is used with autoload_replace=False
+        existing_ck_names = {
+            c.name
+            for c in table.constraints
+            if isinstance(c, sa_schema.CheckConstraint) and c.name is not None
+        }
+
+        # also collect sqltext of unnamed check constraints for dedup
+        existing_ck_sqltexts = {
+            str(c.sqltext)
+            for c in table.constraints
+            if isinstance(c, sa_schema.CheckConstraint) and c.name is None
+        }
+
         for const_d in constraints:
+            conname = const_d.get("name")
+            sqltext = const_d.get("sqltext", "")
+
+            # skip check constraints that already exist on the table
+            if conname is not None and conname in existing_ck_names:
+                continue
+            if conname is None and str(sqltext) in existing_ck_sqltexts:
+                continue
+
             table.append_constraint(sa_schema.CheckConstraint(**const_d))
 
     def _reflect_table_comment(
