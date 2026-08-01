@@ -1822,6 +1822,97 @@ class Inspector(inspection.Inspectable["Inspector"]):
         "nulls_last": operators.nulls_last_op,
     }
 
+    @staticmethod
+    def _existing_index_matches(
+        table: sa_schema.Table,
+        name: Optional[str],
+        column_names: Sequence[Optional[str]],
+        unique: bool,
+    ) -> bool:
+        """Return True if ``table`` already carries an :class:`.Index` that
+        matches what reflection is about to add.
+
+        Merge semantics for extend_existing reflection: when the user model
+        already declared an index (either explicitly named or auto-named) that
+        is equivalent to the reflected one, we skip re-adding it so that
+        subsequent CREATE INDEX emission does not duplicate the statement.
+
+        Matching rules:
+
+        * If the reflected item has a name, match by name and type only.
+          Two indexes sharing a name but with different definitions are
+          considered the same object here — we defer to the user model
+          copy and drop the reflected one, matching how columns are handled
+          under autoload_replace=False.
+        * If unnamed, match by column set and unique flag.
+        """
+        target_cols = tuple(c for c in column_names if c is not None)
+        for existing in table.indexes:
+            if name is not None and existing.name is not None:
+                if existing.name == name:
+                    return True
+                continue
+            if name is None and existing.name is None:
+                existing_cols = tuple(c.name for c in existing.columns)
+                if (
+                    existing_cols == target_cols
+                    and bool(existing.unique) == bool(unique)
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _existing_unique_matches(
+        table: sa_schema.Table,
+        name: Optional[str],
+        column_names: Sequence[str],
+    ) -> bool:
+        """Return True if ``table`` already carries a
+        :class:`.UniqueConstraint` equivalent to the reflected one.
+
+        See :meth:`._existing_index_matches` for the matching rules.
+        """
+        target_cols = tuple(column_names)
+        for existing in table.constraints:
+            if not isinstance(existing, sa_schema.UniqueConstraint):
+                continue
+            if name is not None and existing.name is not None:
+                if existing.name == name:
+                    return True
+                continue
+            if name is None and existing.name is None:
+                existing_cols = tuple(c.name for c in existing.columns)
+                if existing_cols == target_cols:
+                    return True
+        return False
+
+    @staticmethod
+    def _existing_check_matches(
+        table: sa_schema.Table,
+        name: Optional[str],
+        sqltext: str,
+    ) -> bool:
+        """Return True if ``table`` already carries a
+        :class:`.CheckConstraint` equivalent to the reflected one.
+
+        Matches by name when both sides are named; otherwise matches by
+        the normalized SQL text of the check expression.
+        """
+        normalized = " ".join((sqltext or "").split())
+        for existing in table.constraints:
+            if not isinstance(existing, sa_schema.CheckConstraint):
+                continue
+            if name is not None and existing.name is not None:
+                if existing.name == name:
+                    return True
+                continue
+            if name is None and existing.name is None:
+                existing_sql = getattr(existing, "sqltext", None)
+                existing_text = "" if existing_sql is None else str(existing_sql)
+                if " ".join(existing_text.split()) == normalized:
+                    return True
+        return False
+
     def _reflect_indexes(
         self,
         _reflect_info: _ReflectionInfo,
@@ -1847,6 +1938,10 @@ class Inspector(inspection.Inspectable["Inspector"]):
             if include_columns and not set(columns).issubset(include_columns):
                 continue
             if duplicates:
+                continue
+            # skip if an equivalent Index is already attached to the table
+            # (extend_existing merge: the user model already declared it)
+            if self._existing_index_matches(table, name, columns, unique):
                 continue
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
@@ -1910,6 +2005,10 @@ class Inspector(inspection.Inspectable["Inspector"]):
                 continue
             if duplicates:
                 continue
+            # skip if an equivalent UniqueConstraint is already attached
+            # (extend_existing merge: user model already declared it)
+            if self._existing_unique_matches(table, conname, columns):
+                continue
             # look for columns by orig name in cols_by_orig_name,
             # but support columns that are in-Python only as fallback
             constrained_cols = []
@@ -1948,6 +2047,12 @@ class Inspector(inspection.Inspectable["Inspector"]):
     ) -> None:
         constraints = _reflect_info.check_constraints.get(table_key, [])
         for const_d in constraints:
+            # skip if an equivalent CheckConstraint is already attached
+            # (extend_existing merge: user model already declared it)
+            if self._existing_check_matches(
+                table, const_d.get("name"), const_d.get("sqltext", "")
+            ):
+                continue
             table.append_constraint(sa_schema.CheckConstraint(**const_d))
 
     def _reflect_table_comment(

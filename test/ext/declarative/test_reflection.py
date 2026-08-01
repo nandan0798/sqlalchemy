@@ -294,6 +294,107 @@ class DeferredReflectionTest(testing.AssertsCompiledSQL, DeferredReflectBase):
         assert not _DeferredMapperConfig._configs
 
 
+class DeferredReflectionNoDuplicateItemsTest(DeferredReflectBase):
+    """When a DeferredReflection subclass carries indexes / unique / check
+    constraints in ``__table_args__`` and reflects the same table with
+    ``extend_existing=True``, the reflected items must not be appended a
+    second time. Foreign key path continues to work unchanged."""
+
+    @classmethod
+    def define_tables(cls, metadata):
+        from sqlalchemy import CheckConstraint
+        from sqlalchemy import Index
+        from sqlalchemy import UniqueConstraint
+
+        Table(
+            "owner",
+            metadata,
+            Column(
+                "id", Integer, primary_key=True, test_needs_autoincrement=True
+            ),
+            Column("name", String(50)),
+            test_needs_fk=True,
+        )
+        Table(
+            "widget",
+            metadata,
+            Column(
+                "id", Integer, primary_key=True, test_needs_autoincrement=True
+            ),
+            Column("owner_id", Integer, ForeignKey("owner.id")),
+            Column("name", String(50)),
+            Column("code", String(50)),
+            Column("size", Integer),
+            UniqueConstraint("name", name="uq_widget_name"),
+            CheckConstraint("size > 0", name="ck_widget_size_pos"),
+            Index("ix_widget_code", "code"),
+            Index(None, "size"),
+            test_needs_fk=True,
+        )
+
+    def test_no_duplicate_after_prepare(self):
+        from sqlalchemy import CheckConstraint
+        from sqlalchemy import Index
+        from sqlalchemy import UniqueConstraint
+        from sqlalchemy.schema import ForeignKeyConstraint
+
+        class Owner(DeferredReflection, ComparableEntity, Base):
+            __tablename__ = "owner"
+            __table_args__ = {"extend_existing": True}
+
+        class Widget(DeferredReflection, ComparableEntity, Base):
+            __tablename__ = "widget"
+            __table_args__ = (
+                UniqueConstraint("name", name="uq_widget_name"),
+                CheckConstraint("size > 0", name="ck_widget_size_pos"),
+                Index("ix_widget_code", "code"),
+                Index(None, "size"),
+                {"extend_existing": True},
+            )
+            # columns declared here so table-args constraints can bind
+            # before reflection fills the rest.
+            id = Column(Integer, primary_key=True)
+            owner_id = Column(Integer, ForeignKey("owner.id"))
+            name = Column(String(50))
+            code = Column(String(50))
+            size = Column(Integer)
+
+        DeferredReflection.prepare(testing.db)
+
+        widget_tbl = Widget.__table__
+
+        # exactly two indexes, one per declaration; no duplicates from reflect
+        eq_(len(widget_tbl.indexes), 2)
+        eq_(
+            {i.name for i in widget_tbl.indexes},
+            {"ix_widget_code", "ix_widget_size"},
+        )
+
+        uniques = [
+            c
+            for c in widget_tbl.constraints
+            if isinstance(c, UniqueConstraint)
+        ]
+        eq_(len(uniques), 1)
+        eq_(uniques[0].name, "uq_widget_name")
+
+        checks = [
+            c
+            for c in widget_tbl.constraints
+            if isinstance(c, CheckConstraint)
+        ]
+        eq_(len(checks), 1)
+        eq_(checks[0].name, "ck_widget_size_pos")
+
+        # foreign key path must remain intact and unduplicated
+        fks = [
+            c
+            for c in widget_tbl.constraints
+            if isinstance(c, ForeignKeyConstraint)
+        ]
+        eq_(len(fks), 1)
+
+
 class DeferredSecondaryReflectionTest(DeferredReflectBase):
     @classmethod
     def define_tables(cls, metadata):
